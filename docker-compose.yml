@@ -1,0 +1,103 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-tracking}
+    ports:
+      - "${POSTGRES_DB_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/init-app-user.sql:/docker-entrypoint-initdb.d/10-init-app-user.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  localstack:
+    image: localstack/localstack:latest
+    ports:
+      - "${LOCALSTACK_PORT:-4566}:4566"
+    environment:
+      SERVICES: sqs
+      DEBUG: 0
+      PERSISTENCE: 1
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+    volumes:
+      - localstack-data:/var/lib/localstack
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Create the SQS queue once LocalStack is healthy
+  localstack-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-test}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-test}
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+    entrypoint: >
+      /bin/sh -c "
+        aws --endpoint-url=http://localstack:4566 sqs create-queue --queue-name ${SQS_QUEUE_NAME:-tracking-events} || true
+      "
+
+  # Database migration runs once at startup, then exits
+  migrator:
+    build:
+      context: .
+      target: migrator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-tracking}?schema=public
+    restart: "no"
+
+  # NestJS API server
+  api:
+    build:
+      context: .
+      target: api
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      localstack-init:
+        condition: service_completed_successfully
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file: .env.docker
+    restart: unless-stopped
+    # healthcheck:
+    #   test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+    #   interval: 10s
+    #   timeout: 5s
+    #   retries: 5
+
+  # worker SQS consumer
+  worker:
+    build:
+      context: .
+      target: worker
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      localstack-init:
+        condition: service_completed_successfully
+    env_file: .env.docker
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+    driver: local
+  localstack-data:
+    driver: local
